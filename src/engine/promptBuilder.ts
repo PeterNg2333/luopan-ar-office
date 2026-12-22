@@ -1,5 +1,7 @@
 import {
   ELEMENT_LABEL,
+  pointToPalace,
+  type DraftObject,
   type FullAnalysis,
   type RoomBounds,
   type UserProfile
@@ -9,7 +11,8 @@ export function buildGeminiPrompt(
   analysis: FullAnalysis,
   profile: UserProfile,
   bounds: RoomBounds,
-  northOffsetDeg: number
+  northOffsetDeg: number,
+  draftObjects: DraftObject[] = []
 ): string {
   const widthM = (bounds.maxX - bounds.minX).toFixed(2);
   const depthM = (bounds.maxZ - bounds.minZ).toFixed(2);
@@ -37,6 +40,17 @@ export function buildGeminiPrompt(
       ? analysis.shaList.map((s) => s.label).join('、')
       : '未偵測到明顯幾何形煞';
 
+  const draftText =
+    draftObjects.length > 0
+      ? draftObjects
+          .map((obj) => {
+            const pDir = pointToPalace({ x: obj.x, z: obj.z }, bounds, northOffsetDeg);
+            const pLabel = analysis.palaces.find((p) => p.dir === pDir)?.dirLabel ?? pDir;
+            return `${obj.label}(${obj.rawClass}@${pLabel})`;
+          })
+          .join('、')
+      : '無';
+
   return [
     `你是一位精通玄空九宮飛星與八宅風水的現代辦公室空間顧問。以下是由 AR 實景掃描與程式精準排出的辦公室數據，請直接根據數據給予具體、實用、簡潔的佈局與化煞建議（勿重新排盤）：`,
     ``,
@@ -45,6 +59,7 @@ export function buildGeminiPrompt(
     `- 空間尺寸：X ${widthM}m × Y ${depthM}m（羅盤偏移 ${Math.round(northOffsetDeg)}°）`,
     `- 用戶命理：${profile.birthYear}年${profile.birthMonth}月（${profile.gender === 'M' ? '男' : '女'}）｜生肖屬${analysis.zodiac}｜本命卦：${analysis.kuaName}卦（${analysis.kuaGroup}命）｜${analysis.fateTemp}（喜${luckyStr}）`,
     `- 幾何形煞檢測：${shaText}`,
+    `- AR 物件掃描草圖：${draftText}`,
     ``,
     `【辦公室九宮飛星盤】`,
     gridLines,

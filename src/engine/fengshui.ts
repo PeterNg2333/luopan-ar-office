@@ -21,6 +21,18 @@ export interface FloorPin {
   z: number;
 }
 
+export type DraftObjectKind = 'desk' | 'chair' | 'screen' | 'plant' | 'storage';
+
+export interface DraftObject {
+  id: string;
+  kind: DraftObjectKind;
+  label: string;
+  rawClass: string;
+  x: number;
+  z: number;
+  score: number;
+}
+
 export interface OfficePins {
   door: FloorPin | null;
   desk: FloorPin | null;
@@ -313,6 +325,12 @@ export function getZodiacDirections(birthYear: number): {
     horseDir: horseMap[triad],
     nobleDir: nobleMap[triad]
   };
+}
+
+export function headingToDirection(deg: number): Exclude<DirectionKey, 'C'> {
+  const norm = ((deg % 360) + 360) % 360;
+  const sectors: Array<Exclude<DirectionKey, 'C'>> = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return sectors[Math.round(norm / 45) % 8];
 }
 
 /**

@@ -1,9 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Armchair, DoorOpen, AppWindow, ShieldAlert } from 'lucide-react';
+import {
+  AppWindow,
+  Armchair,
+  DoorOpen,
+  Monitor,
+  Package,
+  ShieldAlert,
+  Table2,
+  Trees
+} from 'lucide-react';
 import {
   DIRECTIONS_GRID,
   type DirectionKey,
+  type DraftObject,
+  type DraftObjectKind,
   type FloorPin,
   type FullAnalysis,
   type OfficePins,
@@ -29,10 +40,19 @@ interface ProjectedPin {
   visible: boolean;
 }
 
+interface ProjectedDraft {
+  id: string;
+  kind: DraftObjectKind;
+  x: number;
+  y: number;
+  visible: boolean;
+}
+
 interface SpatialStageProps {
   analysis: FullAnalysis;
   bounds: RoomBounds;
   pins: OfficePins;
+  draftObjects: DraftObject[];
   northOffsetDeg: number;
   selectedDir: DirectionKey;
   onSelectDir: (dir: DirectionKey) => void;
@@ -53,9 +73,9 @@ interface SpatialStageProps {
 }
 
 const TIER_HEX: Record<string, number> = {
-  peak: 0xfbbf24,
-  good: 0x22c58b,
-  caution: 0x94a3b8,
+  peak: 0xf59e0b,
+  good: 0x10b981,
+  caution: 0xd6b57c,
   bad: 0xf97316,
   danger: 0xef4444
 };
@@ -64,6 +84,7 @@ export function SpatialStage({
   analysis,
   bounds,
   pins,
+  draftObjects,
   northOffsetDeg,
   selectedDir,
   onSelectDir,
@@ -85,12 +106,14 @@ export function SpatialStage({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [badges, setBadges] = useState<ProjectedBadge[]>([]);
   const [pinBadges, setPinBadges] = useState<ProjectedPin[]>([]);
+  const [draftBadges, setDraftBadges] = useState<ProjectedDraft[]>([]);
 
   // Mutable refs for animation loop without tearing down WebGL
   const stateRef = useRef({
     analysis,
     bounds,
     pins,
+    draftObjects,
     northOffsetDeg,
     selectedDir,
     activeTool,
@@ -104,6 +127,7 @@ export function SpatialStage({
     analysis,
     bounds,
     pins,
+    draftObjects,
     northOffsetDeg,
     selectedDir,
     activeTool,
@@ -182,7 +206,7 @@ export function SpatialStage({
         callbacksRef.current.onXrStateChange(true);
         session.addEventListener('end', () => {
           xrSessionRef.current = null;
-          renderer.setClearAlpha(1);
+          renderer.setClearAlpha(0);
           callbacksRef.current.onXrStateChange(false);
         });
       })
@@ -233,36 +257,118 @@ export function SpatialStage({
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setClearColor(0x0b0c0e, 1);
+    renderer.setClearColor(0xfaf5ec, 0);
     renderer.xr.enabled = true;
     rendererRef.current = renderer;
     container.appendChild(renderer.domElement);
 
     // Subtle studio lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+    scene.add(new THREE.AmbientLight(0xffffff, 1.0));
 
-    // Infinite architectural metric grid (hidden in XR)
-    const metricGrid = new THREE.GridHelper(24, 24, 0x262930, 0x17191e);
-    metricGrid.position.y = -0.01;
+    // Warm architectural metric grid (hidden in XR)
+    const metricGrid = new THREE.GridHelper(24, 24, 0xe2d2b5, 0xefe5d2);
+    metricGrid.position.y = -0.015;
     scene.add(metricGrid);
 
     // Root spatial group (anchored at floor Y in XR, 0 in simulator)
     const spatialRoot = new THREE.Group();
     scene.add(spatialRoot);
 
-    // Office outer perimeter wireframe
+    // Office outer perimeter wireframe (warm bronze)
     const roomOutlineMat = new THREE.LineBasicMaterial({
-      color: 0xf8f7f4,
+      color: 0x9a5b13,
       transparent: true,
-      opacity: 0.72
+      opacity: 0.78
     });
     const roomOutlineGeom = new THREE.BufferGeometry();
     const roomOutline = new THREE.LineLoop(roomOutlineGeom, roomOutlineMat);
     spatialRoot.add(roomOutline);
 
-    // Compass-aligned Nine Palace container
+    // Compass-aligned Nine Palace + Luo Pan container
     const palaceGroup = new THREE.Group();
     spatialRoot.add(palaceGroup);
+
+    // Luo Pan concentric rings + 24-Mountain degree ticks (normalized unit radius = 1)
+    const luopanGroup = new THREE.Group();
+    luopanGroup.position.y = -0.004;
+    palaceGroup.add(luopanGroup);
+
+    // Subtle sunlit disc backing inside outer Luo Pan ring
+    const lpDiscGeom = new THREE.CircleGeometry(1, 96);
+    lpDiscGeom.rotateX(-Math.PI / 2);
+    const lpDisc = new THREE.Mesh(
+      lpDiscGeom,
+      new THREE.MeshBasicMaterial({
+        color: 0xfff8e7,
+        transparent: true,
+        opacity: 0.52,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    luopanGroup.add(lpDisc);
+
+    // Concentric golden-orange rings
+    const makeRing = (radius: number, color: number, opacity: number) => {
+      const pts: THREE.Vector3[] = [];
+      const segs = 96;
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        pts.push(new THREE.Vector3(Math.sin(a) * radius, 0.002, -Math.cos(a) * radius));
+      }
+      const g = new THREE.BufferGeometry().setFromPoints(pts);
+      const m = new THREE.LineBasicMaterial({ color, transparent: true, opacity });
+      return new THREE.Line(g, m);
+    };
+    luopanGroup.add(makeRing(1.0, 0xea580c, 0.62));
+    luopanGroup.add(makeRing(0.91, 0xd97706, 0.45));
+    luopanGroup.add(makeRing(0.81, 0xf59e0b, 0.34));
+
+    // 24-Mountain radial ticks (every 15 deg) + 8 Bagua sector spokes
+    const majorTickPts: THREE.Vector3[] = [];
+    const minorTickPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 24; i++) {
+      const a = (i * 15 * Math.PI) / 180;
+      const sin = Math.sin(a);
+      const cos = -Math.cos(a);
+      if (i % 3 === 0) {
+        majorTickPts.push(
+          new THREE.Vector3(sin * 0.81, 0.003, cos * 0.81),
+          new THREE.Vector3(sin * 1.0, 0.003, cos * 1.0)
+        );
+      } else {
+        minorTickPts.push(
+          new THREE.Vector3(sin * 0.91, 0.003, cos * 0.91),
+          new THREE.Vector3(sin * 1.0, 0.003, cos * 1.0)
+        );
+      }
+    }
+    luopanGroup.add(
+      new THREE.LineSegments(
+        new THREE.BufferGeometry().setFromPoints(majorTickPts),
+        new THREE.LineBasicMaterial({ color: 0xea580c, transparent: true, opacity: 0.55 })
+      )
+    );
+    luopanGroup.add(
+      new THREE.LineSegments(
+        new THREE.BufferGeometry().setFromPoints(minorTickPts),
+        new THREE.LineBasicMaterial({ color: 0xd97706, transparent: true, opacity: 0.42 })
+      )
+    );
+
+    // Taiji center crosshair
+    const crossPts = [
+      new THREE.Vector3(-0.08, 0.012, 0),
+      new THREE.Vector3(0.08, 0.012, 0),
+      new THREE.Vector3(0, 0.012, -0.08),
+      new THREE.Vector3(0, 0.012, 0.08)
+    ];
+    luopanGroup.add(
+      new THREE.LineSegments(
+        new THREE.BufferGeometry().setFromPoints(crossPts),
+        new THREE.LineBasicMaterial({ color: 0xea580c, transparent: true, opacity: 0.72 })
+      )
+    );
 
     const cellMeshes = new Map<
       DirectionKey,
@@ -306,26 +412,26 @@ export function SpatialStage({
       cellMeshes.set(cell.dir, { fill, border });
     });
 
-    // North needle indicator on floor edge
-    const northConeGeom = new THREE.ConeGeometry(0.14, 0.34, 3);
+    // North needle indicator on Luo Pan outer edge (warm vermilion-orange)
+    const northConeGeom = new THREE.ConeGeometry(0.16, 0.38, 3);
     northConeGeom.rotateX(-Math.PI / 2);
-    const northConeMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const northConeMat = new THREE.MeshBasicMaterial({ color: 0xea580c });
     const northCone = new THREE.Mesh(northConeGeom, northConeMat);
     palaceGroup.add(northCone);
 
     // Avatar reticle (user standing/walking point)
     const avatarGroup = new THREE.Group();
-    const avatarRingGeom = new THREE.RingGeometry(0.14, 0.2, 32);
+    const avatarRingGeom = new THREE.RingGeometry(0.14, 0.21, 32);
     avatarRingGeom.rotateX(-Math.PI / 2);
     const avatarRing = new THREE.Mesh(
       avatarRingGeom,
-      new THREE.MeshBasicMaterial({ color: 0xf8f7f4, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0xea580c, side: THREE.DoubleSide })
     );
-    const avatarDotGeom = new THREE.CircleGeometry(0.06, 20);
+    const avatarDotGeom = new THREE.CircleGeometry(0.07, 20);
     avatarDotGeom.rotateX(-Math.PI / 2);
     const avatarDot = new THREE.Mesh(
       avatarDotGeom,
-      new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide })
     );
     avatarGroup.add(avatarRing, avatarDot);
     avatarGroup.position.y = 0.03;
@@ -333,9 +439,9 @@ export function SpatialStage({
 
     // Walk trail polyline
     const trailMat = new THREE.LineBasicMaterial({
-      color: 0xfbbf24,
+      color: 0xea580c,
       transparent: true,
-      opacity: 0.78
+      opacity: 0.85
     });
     const trailGeom = new THREE.BufferGeometry();
     const trailLine = new THREE.Line(trailGeom, trailMat);
@@ -345,16 +451,21 @@ export function SpatialStage({
     // Pins (Door, Desk, Window) 3D markers
     const makePinMarker = (color: number, w: number, d: number) => {
       const g = new THREE.BoxGeometry(w, 0.08, d);
-      const m = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 });
+      const m = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.92 });
       const mesh = new THREE.Mesh(g, m);
       mesh.position.y = 0.04;
       mesh.visible = false;
       spatialRoot.add(mesh);
       return mesh;
     };
-    const doorMesh = makePinMarker(0x22c58b, 0.52, 0.14);
-    const deskMesh = makePinMarker(0xf8f7f4, 0.64, 0.36);
-    const windowMesh = makePinMarker(0x38bdf8, 0.72, 0.1);
+    const doorMesh = makePinMarker(0x0f8a5f, 0.52, 0.14);
+    const deskMesh = makePinMarker(0xea580c, 0.64, 0.36);
+    const windowMesh = makePinMarker(0x0284c7, 0.72, 0.1);
+
+    // Dynamic group for AR-detected Office Draft furniture blocks
+    const draftGroup = new THREE.Group();
+    spatialRoot.add(draftGroup);
+    const draftMeshPool = new Map<string, THREE.Mesh>();
 
     // Sha clash hairline vector (crimson line between Door-Desk or Door-Window)
     const shaLineMat = new THREE.LineBasicMaterial({
@@ -528,19 +639,19 @@ export function SpatialStage({
         spatialRoot.position.y = 0;
         avatarGroup.position.set(s.avatarPos.x, 0.03, s.avatarPos.z);
 
-        // Smooth camera target
+        // Smooth camera target (auto-fit portrait mobile screens so full Luo Pan is visible)
         const target = new THREE.Vector3(cx, 0, cz);
+        const aspectFactor = 1 / Math.max(0.58, Math.min(1, camera.aspect * 1.25));
         if (s.cameraView === 'top') {
-          camera.position.lerp(
-            new THREE.Vector3(cx, Math.max(6.2, Math.max(roomW, roomD) * 1.48), cz + 0.01),
-            0.14
-          );
+          const topHeight = Math.max(7.2, Math.max(roomW, roomD) * 1.85) * aspectFactor;
+          camera.position.lerp(new THREE.Vector3(cx, topHeight, cz + 0.01), 0.14);
           camera.lookAt(target);
         } else {
+          const d = orbitDist * aspectFactor;
           const desired = new THREE.Vector3(
-            cx + orbitDist * Math.sin(orbitYaw) * Math.cos(orbitPitch),
-            orbitDist * Math.sin(orbitPitch),
-            cz + orbitDist * Math.cos(orbitYaw) * Math.cos(orbitPitch)
+            cx + d * Math.sin(orbitYaw) * Math.cos(orbitPitch),
+            d * Math.sin(orbitPitch),
+            cz + d * Math.cos(orbitYaw) * Math.cos(orbitPitch)
           );
           camera.position.lerp(desired, 0.14);
           camera.lookAt(target);
@@ -555,9 +666,13 @@ export function SpatialStage({
         new THREE.Vector3(s.bounds.minX, 0.015, s.bounds.maxZ)
       ]);
 
-      // Update Nine Palace 3x3 cells
+      // Update Nine Palace 3x3 cells & outer Luo Pan rings
       palaceGroup.position.set(cx, 0.005, cz);
       palaceGroup.rotation.y = (-s.northOffsetDeg * Math.PI) / 180;
+
+      const luopanRadius = Math.hypot(roomW / 2, roomD / 2) * 1.24;
+      luopanGroup.scale.set(luopanRadius, 1, luopanRadius);
+      lpDisc.visible = !s.xrActive;
 
       const cellW = roomW / 3;
       const cellD = roomD / 3;
@@ -574,16 +689,16 @@ export function SpatialStage({
         entry.border.position.set(xOff, 0.006, zOff);
         entry.border.scale.set(cellW * 0.96, 1, cellD * 0.96);
 
-        const hex = TIER_HEX[p.tier] ?? 0x94a3b8;
+        const hex = TIER_HEX[p.tier] ?? 0xd6b57c;
         const isSel = p.dir === s.selectedDir;
-        entry.fill.material.color.setHex(hex);
-        entry.fill.material.opacity = isSel ? 0.34 : s.xrActive ? 0.22 : 0.13;
-        entry.border.material.color.setHex(isSel ? 0xf8f7f4 : hex);
-        entry.border.material.opacity = isSel ? 0.95 : 0.45;
+        entry.fill.material.color.setHex(isSel ? 0xf59e0b : hex);
+        entry.fill.material.opacity = isSel ? 0.32 : s.xrActive ? 0.24 : 0.17;
+        entry.border.material.color.setHex(isSel ? 0xea580c : hex);
+        entry.border.material.opacity = isSel ? 0.95 : 0.55;
       });
 
-      // Position North indicator needle just beyond North edge
-      northCone.position.set(0, 0.02, -roomD / 2 - 0.32);
+      // Position North indicator needle just beyond outer Luo Pan rim
+      northCone.position.set(0, 0.02, -luopanRadius - 0.18);
 
       // Update Walk trail
       if (s.walkTrail.length >= 2) {
@@ -613,6 +728,43 @@ export function SpatialStage({
         windowMesh.visible = true;
       } else {
         windowMesh.visible = false;
+      }
+
+      // Sync AR-detected Office Draft 3D furniture blocks
+      const activeIds = new Set(s.draftObjects.map((o) => o.id));
+      for (const [id, mesh] of draftMeshPool.entries()) {
+        if (!activeIds.has(id)) {
+          draftGroup.remove(mesh);
+          mesh.geometry.dispose();
+          (mesh.material as THREE.Material).dispose();
+          draftMeshPool.delete(id);
+        }
+      }
+      for (const obj of s.draftObjects) {
+        let mesh = draftMeshPool.get(obj.id);
+        if (!mesh) {
+          const dim =
+            obj.kind === 'desk'
+              ? [0.76, 0.14, 0.44]
+              : obj.kind === 'plant'
+                ? [0.28, 0.24, 0.28]
+                : obj.kind === 'chair'
+                  ? [0.36, 0.16, 0.36]
+                  : [0.42, 0.18, 0.3];
+          const color =
+            obj.kind === 'plant'
+              ? 0x10b981
+              : obj.kind === 'desk' || obj.kind === 'screen'
+                ? 0xf59e0b
+                : 0xd97706;
+          mesh = new THREE.Mesh(
+            new THREE.BoxGeometry(dim[0], dim[1], dim[2]),
+            new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78 })
+          );
+          draftGroup.add(mesh);
+          draftMeshPool.set(obj.id, mesh);
+        }
+        mesh.position.set(obj.x, 0.09, obj.z);
       }
 
       // Update Sha lines
@@ -678,6 +830,20 @@ export function SpatialStage({
           });
         });
         setPinBadges(nextPins);
+
+        const nextDrafts: ProjectedDraft[] = s.draftObjects.map((obj) => {
+          const v = new THREE.Vector3(obj.x, 0.28, obj.z);
+          v.applyMatrix4(spatialRoot.matrixWorld);
+          v.project(activeCam);
+          return {
+            id: obj.id,
+            kind: obj.kind,
+            x: (v.x * 0.5 + 0.5) * w,
+            y: (-v.y * 0.5 + 0.5) * h,
+            visible: v.z > -1 && v.z < 1
+          };
+        });
+        setDraftBadges(nextDrafts);
       }
     });
 
@@ -749,6 +915,23 @@ export function SpatialStage({
               {pb.kind === 'door' && <DoorOpen size={13} />}
               {pb.kind === 'desk' && <Armchair size={13} />}
               {pb.kind === 'window' && <AppWindow size={13} />}
+            </div>
+          );
+        })}
+
+        {draftBadges.map((db) => {
+          if (!db.visible) return null;
+          return (
+            <div
+              key={db.id}
+              className={`draft-chip draft-${db.kind}`}
+              style={{ transform: `translate(-50%, -50%) translate(${db.x}px, ${db.y}px)` }}
+            >
+              {db.kind === 'desk' && <Table2 size={12} />}
+              {db.kind === 'chair' && <Armchair size={12} />}
+              {db.kind === 'screen' && <Monitor size={12} />}
+              {db.kind === 'plant' && <Trees size={12} />}
+              {db.kind === 'storage' && <Package size={12} />}
             </div>
           );
         })}

@@ -4,6 +4,7 @@ import {
   Armchair,
   Box,
   Calendar,
+  Camera,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -29,6 +30,7 @@ import {
   computeFullAnalysis,
   ELEMENT_LABEL,
   type DirectionKey,
+  type DraftObject,
   type FloorPin,
   type OfficePins,
   type RoomBounds,
@@ -41,6 +43,7 @@ import {
   type CameraView,
   type LayerMode
 } from './components/SpatialStage';
+import { CameraAROverlay } from './components/CameraAROverlay';
 import { CompassRose } from './components/CompassRose';
 import { ElementIcon, StarIcon } from './components/Icons';
 
@@ -98,8 +101,10 @@ export default function App() {
 
   const [bounds, setBounds] = useState<RoomBounds>(DEFAULT_BOUNDS);
   const [pins, setPins] = useState<OfficePins>(DEFAULT_PINS);
+  const [draftObjects, setDraftObjects] = useState<DraftObject[]>([]);
   const [northOffsetDeg, setNorthOffsetDeg] = useState<number>(0);
   const [liveCompass, setLiveCompass] = useState<boolean>(false);
+  const [cameraArOpen, setCameraArOpen] = useState<boolean>(false);
 
   const [selectedDir, setSelectedDir] = useState<DirectionKey>('SE');
   const [activeTool, setActiveTool] = useState<ActiveTool>('select');
@@ -203,9 +208,79 @@ export default function App() {
     setActiveTool('select');
     setBounds(DEFAULT_BOUNDS);
     setPins(DEFAULT_PINS);
+    setDraftObjects([]);
     setAvatarPos({ x: 0, z: 0 });
     setWalkTrail([{ x: 0, z: 0 }]);
   };
+
+  const handleOpenCameraAR = async () => {
+    // Request iOS compass permission inside user gesture if needed
+    const devOri = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof devOri?.requestPermission === 'function') {
+      try {
+        await devOri.requestPermission();
+      } catch {
+        // continue into camera AR even if compass denied
+      }
+    }
+    setOpenPopover('none');
+    setCameraArOpen(true);
+  };
+
+  const handleDetectObject = useCallback((incoming: Omit<DraftObject, 'id'>) => {
+    setDraftObjects((prev) => {
+      const idx = prev.findIndex(
+        (o) => o.kind === incoming.kind && Math.hypot(o.x - incoming.x, o.z - incoming.z) < 0.9
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        const existing = next[idx];
+        next[idx] = {
+          ...existing,
+          x: Number((existing.x * 0.78 + incoming.x * 0.22).toFixed(2)),
+          z: Number((existing.z * 0.78 + incoming.z * 0.22).toFixed(2)),
+          score: Math.max(existing.score, incoming.score)
+        };
+        return next;
+      }
+      if (prev.length >= 24) return prev;
+      return [
+        ...prev,
+        {
+          ...incoming,
+          id: `${incoming.kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        }
+      ];
+    });
+
+    // Auto-expand Office Draft bounds around newly detected objects
+    setBounds((prev) => ({
+      minX: Math.min(prev.minX, incoming.x - 0.65),
+      maxX: Math.max(prev.maxX, incoming.x + 0.65),
+      minZ: Math.min(prev.minZ, incoming.z - 0.65),
+      maxZ: Math.max(prev.maxZ, incoming.z + 0.65)
+    }));
+
+    // Auto-snap Desk pin if a workstation object is detected
+    if (incoming.kind === 'desk' || incoming.kind === 'screen') {
+      setPins((prev) => ({
+        ...prev,
+        desk: { x: incoming.x, z: incoming.z }
+      }));
+    }
+  }, []);
+
+  const handleDropPinFromAR = useCallback((kind: 'door' | 'desk' | 'window', pos: FloorPin) => {
+    setPins((prev) => ({ ...prev, [kind]: pos }));
+    setBounds((prev) => ({
+      minX: Math.min(prev.minX, pos.x - 0.4),
+      maxX: Math.max(prev.maxX, pos.x + 0.4),
+      minZ: Math.min(prev.minZ, pos.z - 0.4),
+      maxZ: Math.max(prev.maxZ, pos.z + 0.4)
+    }));
+  }, []);
 
   const handlePlacePin = useCallback((kind: 'door' | 'desk' | 'window', pos: FloorPin) => {
     setPins((prev) => ({ ...prev, [kind]: pos }));
@@ -234,7 +309,7 @@ export default function App() {
   };
 
   const copyPromptToClipboard = async () => {
-    const prompt = buildGeminiPrompt(analysis, profile, bounds, northOffsetDeg);
+    const prompt = buildGeminiPrompt(analysis, profile, bounds, northOffsetDeg, draftObjects);
     try {
       await navigator.clipboard.writeText(prompt);
     } catch {
@@ -276,6 +351,7 @@ export default function App() {
         analysis={analysis}
         bounds={bounds}
         pins={pins}
+        draftObjects={draftObjects}
         northOffsetDeg={northOffsetDeg}
         selectedDir={selectedDir}
         onSelectDir={setSelectedDir}
@@ -367,15 +443,24 @@ export default function App() {
                 {cameraView === '3d' ? <Grid2x2 size={15} /> : <Box size={15} />}
               </button>
 
+              <button
+                type="button"
+                className="icon-btn primary"
+                onClick={handleOpenCameraAR}
+                title="AR 相機自動草圖"
+              >
+                <Camera size={15} />
+                <span>AR</span>
+              </button>
+
               {xrSupported && (
                 <button
                   type="button"
                   className={`icon-btn ${xrActive ? 'xr-on' : ''}`}
                   onClick={() => setXrRequestSignal((n) => n + 1)}
-                  title="Chrome WebXR AR"
+                  title="WebXR"
                 >
                   <Scan size={15} />
-                  <span>AR</span>
                 </button>
               )}
             </div>
@@ -629,6 +714,21 @@ export default function App() {
           </div>
         </div>
       </div>
+      {cameraArOpen && (
+        <CameraAROverlay
+          analysis={analysis}
+          bounds={bounds}
+          pins={pins}
+          draftObjects={draftObjects}
+          headingDeg={northOffsetDeg}
+          avatarPos={avatarPos}
+          onHeadingChange={setNorthOffsetDeg}
+          onDetectObject={handleDetectObject}
+          onDropPinAtBearing={handleDropPinFromAR}
+          onClearDraft={() => setDraftObjects([])}
+          onClose={() => setCameraArOpen(false)}
+        />
+      )}
     </div>
   );
 }
