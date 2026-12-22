@@ -36,7 +36,10 @@ import {
   type RoomBounds,
   type UserProfile
 } from './engine/fengshui';
-import { subscribeStableCompass } from './engine/compass';
+import {
+  requestCompassPermissionIfNeeded,
+  subscribeStableCompass
+} from './engine/compass';
 import { buildGeminiPrompt } from './engine/promptBuilder';
 import {
   SpatialStage,
@@ -104,6 +107,7 @@ export default function App() {
   const [pins, setPins] = useState<OfficePins>(DEFAULT_PINS);
   const [draftObjects, setDraftObjects] = useState<DraftObject[]>([]);
   const [northOffsetDeg, setNorthOffsetDeg] = useState<number>(0);
+  const [cameraHeadingDeg, setCameraHeadingDeg] = useState<number>(0);
   const [liveCompass, setLiveCompass] = useState<boolean>(false);
   const [cameraArOpen, setCameraArOpen] = useState<boolean>(false);
 
@@ -205,19 +209,16 @@ export default function App() {
   };
 
   const handleOpenCameraAR = async () => {
-    // Request iOS compass permission inside user gesture if needed
-    const devOri = DeviceOrientationEvent as unknown as {
-      requestPermission?: () => Promise<'granted' | 'denied'>;
-    };
-    if (typeof devOri?.requestPermission === 'function') {
-      try {
-        await devOri.requestPermission();
-      } catch {
-        // continue into camera AR even if compass denied
-      }
-    }
+    await requestCompassPermissionIfNeeded();
     setOpenPopover('none');
     setCameraArOpen(true);
+  };
+
+  const handleToggleLiveCompass = async () => {
+    if (!liveCompass) {
+      await requestCompassPermissionIfNeeded();
+    }
+    setLiveCompass((v) => !v);
   };
 
   const handleDetectObject = useCallback((incoming: Omit<DraftObject, 'id'>) => {
@@ -477,7 +478,7 @@ export default function App() {
             <button
               type="button"
               className={`icon-btn ${liveCompass ? 'active' : ''}`}
-              onClick={() => setLiveCompass((v) => !v)}
+              onClick={handleToggleLiveCompass}
               title="自動羅盤"
             >
               <Navigation size={14} />
@@ -711,9 +712,9 @@ export default function App() {
           bounds={bounds}
           pins={pins}
           draftObjects={draftObjects}
-          headingDeg={northOffsetDeg}
+          headingDeg={cameraHeadingDeg}
           avatarPos={avatarPos}
-          onHeadingChange={setNorthOffsetDeg}
+          onHeadingChange={setCameraHeadingDeg}
           onDetectObject={handleDetectObject}
           onDropPinAtBearing={handleDropPinFromAR}
           onClearDraft={() => setDraftObjects([])}

@@ -1,7 +1,7 @@
 /**
  * Stabilized, tilt-compensated browser compass engine.
  * Fixes the 3 classic mobile WebAR compass bugs:
- * 1. Never mixes `deviceorientationabsolute` with relative `deviceorientation`.
+ * 1. Selects a single orientation source (prefers `deviceorientationabsolute` exclusively when present).
  * 2. Tilt-compensated rear-camera heading (no 180° gimbal flip when holding phone upright).
  * 3. Shortest-arc circular EMA smoothing across 359° <-> 0° + deadband.
  */
@@ -25,6 +25,20 @@ export function shortestAngleDelta(fromDeg: number, toDeg: number): number {
   let diff = ((toDeg - fromDeg + 540) % 360) - 180;
   if (diff < -180) diff += 360;
   return diff;
+}
+
+export async function requestCompassPermissionIfNeeded(): Promise<void> {
+  if (typeof DeviceOrientationEvent === 'undefined') return;
+  const devOri = DeviceOrientationEvent as unknown as {
+    requestPermission?: () => Promise<'granted' | 'denied'>;
+  };
+  if (typeof devOri.requestPermission === 'function') {
+    try {
+      await devOri.requestPermission();
+    } catch {
+      // Ignore permission rejection so UI degrades gracefully
+    }
+  }
 }
 
 /**
@@ -88,17 +102,16 @@ export function subscribeStableCompass({
   const processEvent = (e: DeviceOrientationEvent, fromAbsoluteListener: boolean) => {
     const iosEvt = e as DeviceOrientationEvent & { webkitCompassHeading?: number };
     const isIosCompass = typeof iosEvt.webkitCompassHeading === 'number';
-    const isAbsolute = fromAbsoluteListener || e.absolute === true || isIosCompass;
 
     if (fromAbsoluteListener) {
+      if (!hasAbsoluteSource) {
+        // Snap immediately when upgrading from fallback to first true absolute sample
+        smoothed = null;
+      }
       hasAbsoluteSource = true;
     } else if (hasAbsoluteSource && !isIosCompass) {
-      // Critical fix: NEVER mix relative `deviceorientation` once absolute stream exists
       return;
     }
-
-    // Ignore uncalibrated relative events if we already locked to absolute
-    if (!isAbsolute && hasAbsoluteSource) return;
 
     const raw = extractTiltCompensatedHeading(e);
     if (raw === null) return;
@@ -111,8 +124,6 @@ export function subscribeStableCompass({
     }
 
     const delta = shortestAngleDelta(smoothed, raw);
-
-    // Reject single-frame magnetic glitch spikes (> 65 deg jump in 1 frame) softly
     const clampedDelta = Math.max(-35, Math.min(35, delta));
     smoothed = normalizeDeg(smoothed + clampedDelta * smoothing);
 
@@ -125,14 +136,22 @@ export function subscribeStableCompass({
     }
   };
 
+  // Prefer exclusive `deviceorientationabsolute` on Chromium/Android so relative gyro never races
+  const supportsAbsoluteEvent = 'ondeviceorientationabsolute' in window;
   const onAbs = (e: Event) => processEvent(e as DeviceOrientationEvent, true);
   const onStd = (e: Event) => processEvent(e as DeviceOrientationEvent, false);
 
-  window.addEventListener('deviceorientationabsolute', onAbs, true);
-  window.addEventListener('deviceorientation', onStd, true);
+  if (supportsAbsoluteEvent) {
+    window.addEventListener('deviceorientationabsolute', onAbs, true);
+  } else {
+    window.addEventListener('deviceorientation', onStd, true);
+  }
 
   return () => {
-    window.removeEventListener('deviceorientationabsolute', onAbs, true);
-    window.removeEventListener('deviceorientation', onStd, true);
+    if (supportsAbsoluteEvent) {
+      window.removeEventListener('deviceorientationabsolute', onAbs, true);
+    } else {
+      window.removeEventListener('deviceorientation', onStd, true);
+    }
   };
 }
