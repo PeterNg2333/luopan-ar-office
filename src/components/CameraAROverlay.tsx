@@ -6,8 +6,10 @@ import {
   Check,
   DoorOpen,
   Loader2,
+  Lock,
   ScanSearch,
-  Trash2
+  Trash2,
+  Unlock
 } from 'lucide-react';
 import {
   headingToDirection,
@@ -18,6 +20,11 @@ import {
   type OfficePins,
   type RoomBounds
 } from '../engine/fengshui';
+import {
+  normalizeDeg,
+  shortestAngleDelta,
+  subscribeStableCompass
+} from '../engine/compass';
 import { StarIcon } from './Icons';
 
 interface CameraAROverlayProps {
@@ -98,10 +105,12 @@ export function CameraAROverlay({
   const [camState, setCamState] = useState<'loading' | 'live' | 'error'>('loading');
   const [detectorState, setDetectorState] = useState<'loading' | 'ready' | 'off'>('loading');
   const [autoMap, setAutoMap] = useState<boolean>(true);
+  const [compassLocked, setCompassLocked] = useState<boolean>(false);
   const [liveCount, setLiveCount] = useState<number>(0);
 
   const headingRef = useRef<number>(headingDeg);
   headingRef.current = headingDeg;
+  const visualHeadingRef = useRef<number>(headingDeg);
   const avatarRef = useRef<FloorPin>(avatarPos);
   avatarRef.current = avatarPos;
   const autoMapRef = useRef<boolean>(autoMap);
@@ -155,24 +164,15 @@ export function CameraAROverlay({
     };
   }, []);
 
-  // Listen to device compass / gyroscope heading while in AR
+  // Stabilized, tilt-compensated compass subscription (no dual-source jumping or 90-deg flip)
   useEffect(() => {
-    const onOrientation = (e: DeviceOrientationEvent) => {
-      const anyEvt = e as DeviceOrientationEvent & { webkitCompassHeading?: number };
-      if (typeof anyEvt.webkitCompassHeading === 'number' && !Number.isNaN(anyEvt.webkitCompassHeading)) {
-        onHeadingChange(Math.round(anyEvt.webkitCompassHeading));
-      } else if (typeof e.alpha === 'number') {
-        const heading = (360 - e.alpha) % 360;
-        onHeadingChange(Math.round(heading));
-      }
-    };
-    window.addEventListener('deviceorientationabsolute', onOrientation as EventListener, true);
-    window.addEventListener('deviceorientation', onOrientation, true);
-    return () => {
-      window.removeEventListener('deviceorientationabsolute', onOrientation as EventListener, true);
-      window.removeEventListener('deviceorientation', onOrientation, true);
-    };
-  }, [onHeadingChange]);
+    if (compassLocked) return;
+    return subscribeStableCompass({
+      smoothing: 0.12,
+      deadbandDeg: 0.5,
+      onHeading: onHeadingChange
+    });
+  }, [compassLocked, onHeadingChange]);
 
   // Lazy-load pure-frontend TensorFlow.js COCO-SSD model
   useEffect(() => {
@@ -292,10 +292,12 @@ export function CameraAROverlay({
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, w, h);
 
-          // 1. Horizontal Compass Tape across upper viewport
+          // 1. Horizontal Compass Tape across upper viewport (smoothly interpolated at 60fps)
           const tapeY = 74;
           const pxPerDeg = w / 90;
-          const heading = headingRef.current;
+          const stepDiff = shortestAngleDelta(visualHeadingRef.current, headingRef.current);
+          visualHeadingRef.current = normalizeDeg(visualHeadingRef.current + stepDiff * 0.16);
+          const heading = visualHeadingRef.current;
 
           ctx.strokeStyle = 'rgba(255, 251, 235, 0.35)';
           ctx.lineWidth = 1;
@@ -469,6 +471,14 @@ export function CameraAROverlay({
         </div>
 
         <div className="hud-bar">
+          <button
+            type="button"
+            className={`icon-btn ${compassLocked ? 'active' : ''}`}
+            onClick={() => setCompassLocked((v) => !v)}
+            title="鎖定指南針"
+          >
+            {compassLocked ? <Lock size={14} /> : <Unlock size={14} />}
+          </button>
           <button
             type="button"
             className={`icon-btn ${autoMap ? 'active' : ''}`}

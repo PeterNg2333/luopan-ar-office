@@ -36,6 +36,7 @@ import {
   type RoomBounds,
   type UserProfile
 } from './engine/fengshui';
+import { subscribeStableCompass } from './engine/compass';
 import { buildGeminiPrompt } from './engine/promptBuilder';
 import {
   SpatialStage,
@@ -131,25 +132,15 @@ export default function App() {
     }
   }, [profile]);
 
-  // Live browser compass listener (Chrome Android absolute orientation)
+  // Live stabilized browser compass listener (paused when CameraAROverlay owns the sensor)
   useEffect(() => {
-    if (!liveCompass) return;
-    const onOrientation = (e: DeviceOrientationEvent) => {
-      const anyEvt = e as DeviceOrientationEvent & { webkitCompassHeading?: number };
-      if (typeof anyEvt.webkitCompassHeading === 'number') {
-        setNorthOffsetDeg(Math.round(anyEvt.webkitCompassHeading));
-      } else if (typeof e.alpha === 'number') {
-        const heading = (360 - e.alpha) % 360;
-        setNorthOffsetDeg(Math.round(heading));
-      }
-    };
-    window.addEventListener('deviceorientationabsolute', onOrientation as EventListener, true);
-    window.addEventListener('deviceorientation', onOrientation, true);
-    return () => {
-      window.removeEventListener('deviceorientationabsolute', onOrientation as EventListener, true);
-      window.removeEventListener('deviceorientation', onOrientation, true);
-    };
-  }, [liveCompass]);
+    if (!liveCompass || cameraArOpen) return;
+    return subscribeStableCompass({
+      smoothing: 0.14,
+      deadbandDeg: 0.5,
+      onHeading: setNorthOffsetDeg
+    });
+  }, [liveCompass, cameraArOpen]);
 
   const analysis = useMemo(
     () => computeFullAnalysis(year, month, profile, bounds, pins, northOffsetDeg),
