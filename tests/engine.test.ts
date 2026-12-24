@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  commitBirthYearDraft,
   computeFullAnalysis,
   detectGeometricSha,
+  expandBoundsForPoint,
   getAnnualCenterStar,
   getMonthlyCenterStar,
   getPersonalKua,
   headingToDirection,
-  pointToPalace
+  parseCompleteBirthYear,
+  pointToPalace,
+  projectBearingPoint,
+  sanitizeYearDraft
 } from '../src/engine/fengshui.ts';
 import {
   extractTiltCompensatedHeading,
@@ -87,6 +92,35 @@ describe('Nine Palace Flying Stars & BaZhai engine', () => {
       pointToPalace({ x: 1.8, z: 1.8 }, { minX: -2, maxX: 2, minZ: -2, maxZ: 2 }, 0),
       'SE'
     );
+  });
+
+  it('allows free partial typing for birth year and clamps only on commit', () => {
+    assert.equal(sanitizeYearDraft('199'), '199');
+    assert.equal(sanitizeYearDraft(''), '');
+    assert.equal(sanitizeYearDraft('19a98b7'), '1998');
+    assert.equal(parseCompleteBirthYear(''), null);
+    assert.equal(parseCompleteBirthYear('199'), null);
+    assert.equal(parseCompleteBirthYear('1998'), 1998);
+    assert.equal(parseCompleteBirthYear('1800'), null);
+    assert.equal(commitBirthYearDraft('', 1994), 1994);
+    assert.equal(commitBirthYearDraft('1998', 1994), 1998);
+    assert.equal(commitBirthYearDraft('1850', 1994), 1920);
+    assert.equal(commitBirthYearDraft('2099', 1994), 2030);
+  });
+
+  it('projects AR scan bearing points and expands office room bounds', () => {
+    const northPt = projectBearingPoint({ x: 0, z: 0 }, 0, 2.5);
+    assert.deepEqual(northPt, { x: 0, z: -2.5 });
+    const eastPt = projectBearingPoint({ x: 0, z: 0 }, 90, 3);
+    assert.deepEqual(eastPt, { x: 3, z: 0 });
+
+    const expanded = expandBoundsForPoint(
+      { minX: -1, maxX: 1, minZ: -1, maxZ: 1 },
+      eastPt,
+      0.35
+    );
+    assert.equal(expanded.maxX, 3.35);
+    assert.equal(expanded.minX, -1);
   });
 });
 

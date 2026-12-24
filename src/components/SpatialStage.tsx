@@ -66,10 +66,12 @@ interface SpatialStageProps {
   onPlacePin: (kind: 'door' | 'desk' | 'window', pos: FloorPin) => void;
   xrActive: boolean;
   xrRequestSignal: number;
+  paused?: boolean;
   overlayRootRef: React.RefObject<HTMLDivElement | null>;
   onXrStateChange: (active: boolean) => void;
   onXrSupportChange: (supported: boolean) => void;
   onXrBoundsSample: (pos: FloorPin) => void;
+  onXrError?: (message: string) => void;
 }
 
 const TIER_HEX: Record<string, number> = {
@@ -98,10 +100,12 @@ export function SpatialStage({
   onPlacePin,
   xrActive,
   xrRequestSignal,
+  paused = false,
   overlayRootRef,
   onXrStateChange,
   onXrSupportChange,
-  onXrBoundsSample
+  onXrBoundsSample,
+  onXrError
 }: SpatialStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [badges, setBadges] = useState<ProjectedBadge[]>([]);
@@ -121,7 +125,8 @@ export function SpatialStage({
     isScanning,
     avatarPos,
     walkTrail,
-    xrActive
+    xrActive,
+    paused
   });
   stateRef.current = {
     analysis,
@@ -135,7 +140,8 @@ export function SpatialStage({
     isScanning,
     avatarPos,
     walkTrail,
-    xrActive
+    xrActive,
+    paused
   };
 
   const callbacksRef = useRef({
@@ -143,14 +149,16 @@ export function SpatialStage({
     onAvatarMove,
     onPlacePin,
     onXrStateChange,
-    onXrBoundsSample
+    onXrBoundsSample,
+    onXrError
   });
   callbacksRef.current = {
     onSelectDir,
     onAvatarMove,
     onPlacePin,
     onXrStateChange,
-    onXrBoundsSample
+    onXrBoundsSample,
+    onXrError
   };
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -210,8 +218,10 @@ export function SpatialStage({
           callbacksRef.current.onXrStateChange(false);
         });
       })
-      .catch(() => {
+      .catch((err) => {
         callbacksRef.current.onXrStateChange(false);
+        const msg = err instanceof Error && err.message ? err.message : 'WebXR 啟動失敗';
+        callbacksRef.current.onXrError?.(`WebXR 無法啟動（${msg}），請改用 AR 相機掃描`);
       });
   }, [xrRequestSignal, overlayRootRef]);
 
@@ -593,9 +603,12 @@ export function SpatialStage({
       const now = performance.now();
       const dt = Math.min(0.05, (now - lastClock) / 1000);
       lastClock = now;
-      frameCounter++;
 
       const s = stateRef.current;
+      if (s.paused && !s.xrActive) {
+        return;
+      }
+      frameCounter++;
       const cx = (s.bounds.minX + s.bounds.maxX) / 2;
       const cz = (s.bounds.minZ + s.bounds.maxZ) / 2;
       const roomW = Math.max(1.2, s.bounds.maxX - s.bounds.minX);
@@ -881,7 +894,7 @@ export function SpatialStage({
               key={p.dir}
               type="button"
               onClick={() => onSelectDir(p.dir)}
-              className={`palace-pill tier-${p.tier} ${isSelected ? 'selected' : ''}`}
+              className={`palace-pill tier-${p.tier} ${isSelected ? 'selected' : ''} ${activeTool !== 'select' ? 'pill-passthrough' : ''}`}
               style={{ transform: `translate(-50%, -50%) translate(${b.x}px, ${b.y}px)` }}
             >
               {layerMode === 'stars' && (

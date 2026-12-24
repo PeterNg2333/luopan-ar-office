@@ -27,8 +27,14 @@ import {
   User
 } from 'lucide-react';
 import {
+  ANALYSIS_YEAR_MAX,
+  ANALYSIS_YEAR_MIN,
+  commitBirthYearDraft,
   computeFullAnalysis,
   ELEMENT_LABEL,
+  expandBoundsForPoint,
+  parseCompleteBirthYear,
+  sanitizeYearDraft,
   type DirectionKey,
   type DraftObject,
   type FloorPin,
@@ -97,13 +103,25 @@ const LAYER_SHORT: Record<LayerMode, string> = {
   score: '評分'
 };
 
+const ANALYSIS_YEARS = Array.from(
+  { length: ANALYSIS_YEAR_MAX - ANALYSIS_YEAR_MIN + 1 },
+  (_, i) => ANALYSIS_YEAR_MIN + i
+);
+
 export default function App() {
   const now = new Date();
   const [year, setYear] = useState<number>(now.getFullYear());
   const [month, setMonth] = useState<number>(now.getMonth() + 1);
   const [profile, setProfile] = useState<UserProfile>(loadProfile);
+  const [birthYearDraft, setBirthYearDraft] = useState<string>(() => String(profile.birthYear));
 
   const [bounds, setBounds] = useState<RoomBounds>(DEFAULT_BOUNDS);
+  const [roomWDraft, setRoomWDraft] = useState<string>(() =>
+    (DEFAULT_BOUNDS.maxX - DEFAULT_BOUNDS.minX).toFixed(1)
+  );
+  const [roomDDraft, setRoomDDraft] = useState<string>(() =>
+    (DEFAULT_BOUNDS.maxZ - DEFAULT_BOUNDS.minZ).toFixed(1)
+  );
   const [pins, setPins] = useState<OfficePins>(DEFAULT_PINS);
   const [draftObjects, setDraftObjects] = useState<DraftObject[]>([]);
   const [northOffsetDeg, setNorthOffsetDeg] = useState<number>(0);
@@ -120,13 +138,26 @@ export default function App() {
   const [avatarPos, setAvatarPos] = useState<FloorPin>({ x: 0, z: 0 });
   const [walkTrail, setWalkTrail] = useState<FloorPin[]>([{ x: 0, z: 0 }]);
 
-  const [openPopover, setOpenPopover] = useState<'none' | 'compass' | 'profile'>('none');
+  const [openPopover, setOpenPopover] = useState<'none' | 'compass' | 'profile' | 'room'>('none');
   const [copiedMode, setCopiedMode] = useState<'none' | 'copy' | 'gemini'>('none');
+  const [hudToast, setHudToast] = useState<string>('');
 
   const [xrSupported, setXrSupported] = useState<boolean>(false);
   const [xrActive, setXrActive] = useState<boolean>(false);
   const [xrRequestSignal, setXrRequestSignal] = useState<number>(0);
   const overlayRootRef = useRef<HTMLDivElement | null>(null);
+  const arCornerSeededRef = useRef<boolean>(false);
+  const hudToastTimerRef = useRef<number>(0);
+
+  const showHudToast = useCallback((msg: string) => {
+    setHudToast(msg);
+    window.clearTimeout(hudToastTimerRef.current);
+    hudToastTimerRef.current = window.setTimeout(() => setHudToast(''), 2800);
+  }, []);
+
+  useEffect(() => {
+    return () => window.clearTimeout(hudToastTimerRef.current);
+  }, []);
 
   useEffect(() => {
     try {
@@ -135,6 +166,14 @@ export default function App() {
       // ignore storage errors
     }
   }, [profile]);
+
+  // Keep room dimension drafts synced when room popover opens or bounds change outside editing
+  useEffect(() => {
+    if (openPopover !== 'room') {
+      setRoomWDraft((bounds.maxX - bounds.minX).toFixed(1));
+      setRoomDDraft((bounds.maxZ - bounds.minZ).toFixed(1));
+    }
+  }, [bounds, openPopover]);
 
   // Live stabilized browser compass listener (paused when CameraAROverlay owns the sensor)
   useEffect(() => {
@@ -157,12 +196,7 @@ export default function App() {
   );
 
   const expandBoundsWithPoint = useCallback((pt: FloorPin) => {
-    setBounds((prev) => ({
-      minX: Math.min(prev.minX, pt.x - 0.3),
-      maxX: Math.max(prev.maxX, pt.x + 0.3),
-      minZ: Math.min(prev.minZ, pt.z - 0.3),
-      maxZ: Math.max(prev.maxZ, pt.z + 0.3)
-    }));
+    setBounds((prev) => expandBoundsForPoint(prev, pt, 0.3));
   }, []);
 
   const handleAvatarMove = useCallback(
@@ -180,21 +214,25 @@ export default function App() {
     [isScanning, expandBoundsWithPoint]
   );
 
+  const startWalkScan = () => {
+    setOpenPopover('none');
+    setBounds({
+      minX: avatarPos.x - 0.8,
+      maxX: avatarPos.x + 0.8,
+      minZ: avatarPos.z - 0.8,
+      maxZ: avatarPos.z + 0.8
+    });
+    setWalkTrail([avatarPos]);
+    setIsScanning(true);
+    setActiveTool('walk');
+  };
+
   const handleToggleWalkScan = () => {
     if (isScanning) {
       setIsScanning(false);
       setActiveTool('select');
     } else {
-      // Start fresh X/Y scan centered at current position
-      setBounds({
-        minX: avatarPos.x - 0.8,
-        maxX: avatarPos.x + 0.8,
-        minZ: avatarPos.z - 0.8,
-        maxZ: avatarPos.z + 0.8
-      });
-      setWalkTrail([avatarPos]);
-      setIsScanning(true);
-      setActiveTool('walk');
+      startWalkScan();
     }
   };
 
@@ -206,11 +244,13 @@ export default function App() {
     setDraftObjects([]);
     setAvatarPos({ x: 0, z: 0 });
     setWalkTrail([{ x: 0, z: 0 }]);
+    arCornerSeededRef.current = false;
   };
 
   const handleOpenCameraAR = async () => {
     await requestCompassPermissionIfNeeded();
     setOpenPopover('none');
+    arCornerSeededRef.current = false;
     setCameraArOpen(true);
   };
 
@@ -219,6 +259,40 @@ export default function App() {
       await requestCompassPermissionIfNeeded();
     }
     setLiveCompass((v) => !v);
+  };
+
+  const handleBirthYearChange = (raw: string) => {
+    const cleaned = sanitizeYearDraft(raw);
+    setBirthYearDraft(cleaned);
+    const complete = parseCompleteBirthYear(cleaned);
+    if (complete !== null) {
+      setProfile((p) => ({ ...p, birthYear: complete }));
+    }
+  };
+
+  const commitBirthYear = () => {
+    const committed = commitBirthYearDraft(birthYearDraft, profile.birthYear);
+    setProfile((p) => ({ ...p, birthYear: committed }));
+    setBirthYearDraft(String(committed));
+  };
+
+  const applyRoomDimensions = (nextWStr: string, nextDStr: string) => {
+    const parsedW = Number(nextWStr);
+    const parsedD = Number(nextDStr);
+    const curW = bounds.maxX - bounds.minX;
+    const curD = bounds.maxZ - bounds.minZ;
+    const clampedW = Number.isFinite(parsedW) && parsedW > 0 ? Math.max(1.2, Math.min(30, parsedW)) : curW;
+    const clampedD = Number.isFinite(parsedD) && parsedD > 0 ? Math.max(1.2, Math.min(30, parsedD)) : curD;
+    const cx = (bounds.minX + bounds.maxX) / 2;
+    const cz = (bounds.minZ + bounds.maxZ) / 2;
+    setBounds({
+      minX: Number((cx - clampedW / 2).toFixed(2)),
+      maxX: Number((cx + clampedW / 2).toFixed(2)),
+      minZ: Number((cz - clampedD / 2).toFixed(2)),
+      maxZ: Number((cz + clampedD / 2).toFixed(2))
+    });
+    setRoomWDraft(clampedW.toFixed(1));
+    setRoomDDraft(clampedD.toFixed(1));
   };
 
   const handleDetectObject = useCallback((incoming: Omit<DraftObject, 'id'>) => {
@@ -247,15 +321,8 @@ export default function App() {
       ];
     });
 
-    // Auto-expand Office Draft bounds around newly detected objects
-    setBounds((prev) => ({
-      minX: Math.min(prev.minX, incoming.x - 0.65),
-      maxX: Math.max(prev.maxX, incoming.x + 0.65),
-      minZ: Math.min(prev.minZ, incoming.z - 0.65),
-      maxZ: Math.max(prev.maxZ, incoming.z + 0.65)
-    }));
+    setBounds((prev) => expandBoundsForPoint(prev, { x: incoming.x, z: incoming.z }, 0.65));
 
-    // Auto-snap Desk pin if a workstation object is detected
     if (incoming.kind === 'desk' || incoming.kind === 'screen') {
       setPins((prev) => ({
         ...prev,
@@ -264,14 +331,33 @@ export default function App() {
     }
   }, []);
 
+  const handleScanCornerFromAR = useCallback(
+    (pt: FloorPin) => {
+      setBounds((prev) => {
+        if (!arCornerSeededRef.current && draftObjects.length === 0) {
+          arCornerSeededRef.current = true;
+          const seed: RoomBounds = {
+            minX: Math.min(avatarPos.x, pt.x) - 0.35,
+            maxX: Math.max(avatarPos.x, pt.x) + 0.35,
+            minZ: Math.min(avatarPos.z, pt.z) - 0.35,
+            maxZ: Math.max(avatarPos.z, pt.z) + 0.35
+          };
+          return {
+            minX: Math.min(seed.minX, avatarPos.x - 0.8),
+            maxX: Math.max(seed.maxX, avatarPos.x + 0.8),
+            minZ: Math.min(seed.minZ, avatarPos.z - 0.8),
+            maxZ: Math.max(seed.maxZ, avatarPos.z + 0.8)
+          };
+        }
+        return expandBoundsForPoint(prev, pt, 0.35);
+      });
+    },
+    [avatarPos, draftObjects.length]
+  );
+
   const handleDropPinFromAR = useCallback((kind: 'door' | 'desk' | 'window', pos: FloorPin) => {
     setPins((prev) => ({ ...prev, [kind]: pos }));
-    setBounds((prev) => ({
-      minX: Math.min(prev.minX, pos.x - 0.4),
-      maxX: Math.max(prev.maxX, pos.x + 0.4),
-      minZ: Math.min(prev.minZ, pos.z - 0.4),
-      maxZ: Math.max(prev.maxZ, pos.z + 0.4)
-    }));
+    setBounds((prev) => expandBoundsForPoint(prev, pos, 0.4));
   }, []);
 
   const handlePlacePin = useCallback((kind: 'door' | 'desk' | 'window', pos: FloorPin) => {
@@ -279,13 +365,20 @@ export default function App() {
     setActiveTool('select');
   }, []);
 
+  const handleXrStateChange = useCallback((active: boolean) => {
+    setXrActive(active);
+    if (active) {
+      setIsScanning(true);
+    }
+  }, []);
+
   const stepMonth = (delta: number) => {
     const next = month + delta;
     if (next < 1) {
-      setYear((y) => y - 1);
+      setYear((y) => Math.max(ANALYSIS_YEAR_MIN, y - 1));
       setMonth(12);
     } else if (next > 12) {
-      setYear((y) => y + 1);
+      setYear((y) => Math.min(ANALYSIS_YEAR_MAX, y + 1));
       setMonth(1);
     } else {
       setMonth(next);
@@ -357,10 +450,12 @@ export default function App() {
         onPlacePin={handlePlacePin}
         xrActive={xrActive}
         xrRequestSignal={xrRequestSignal}
+        paused={cameraArOpen}
         overlayRootRef={overlayRootRef}
-        onXrStateChange={setXrActive}
+        onXrStateChange={handleXrStateChange}
         onXrSupportChange={setXrSupported}
         onXrBoundsSample={expandBoundsWithPoint}
+        onXrError={showHudToast}
       />
 
       {/* Minimal single-line HUD layer (also WebXR dom-overlay root) */}
@@ -379,10 +474,17 @@ export default function App() {
                 <span className="mono">{String(Math.round(northOffsetDeg)).padStart(3, '0')}°</span>
               </button>
               <span className="sep" />
-              <span className="chip mono">
+              <button
+                type="button"
+                className={`icon-btn mono ${openPopover === 'room' ? 'active' : ''}`}
+                onClick={() => setOpenPopover((p) => (p === 'room' ? 'none' : 'room'))}
+                title="調整辦公室尺寸"
+              >
                 <Ruler size={13} />
-                {widthM}×{depthM}m
-              </span>
+                <span>
+                  {widthM}×{depthM}m
+                </span>
+              </button>
             </div>
           </div>
 
@@ -391,9 +493,30 @@ export default function App() {
               <button type="button" className="icon-btn" onClick={() => stepMonth(-1)} title="上月">
                 <ChevronLeft size={15} />
               </button>
-              <span className="mono" style={{ padding: '0 4px', fontWeight: 600 }}>
-                {year}·{String(month).padStart(2, '0')}
-              </span>
+              <select
+                value={year}
+                onChange={(e) => setYear(Number(e.target.value))}
+                className="hud-inline-select mono"
+                aria-label="流年年份"
+              >
+                {ANALYSIS_YEARS.map((y) => (
+                  <option key={y} value={y}>
+                    {y}年
+                  </option>
+                ))}
+              </select>
+              <select
+                value={month}
+                onChange={(e) => setMonth(Number(e.target.value))}
+                className="hud-inline-select mono"
+                aria-label="流月月份"
+              >
+                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                  <option key={m} value={m}>
+                    {String(m).padStart(2, '0')}月
+                  </option>
+                ))}
+              </select>
               <button type="button" className="icon-btn" onClick={() => stepMonth(1)} title="下月">
                 <ChevronRight size={15} />
               </button>
@@ -439,7 +562,7 @@ export default function App() {
                 type="button"
                 className="icon-btn primary"
                 onClick={handleOpenCameraAR}
-                title="AR 相機自動草圖"
+                title="AR 相機掃描辦公室"
               >
                 <Camera size={15} />
                 <span>AR</span>
@@ -486,22 +609,77 @@ export default function App() {
           </div>
         )}
 
+        {/* ROOM DIMENSIONS POPOVER (manual X × Y size + quick scan shortcuts) */}
+        {openPopover === 'room' && (
+          <div className="popover-row popover-left">
+            <Ruler size={14} />
+            <span className="popover-label">X</span>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={roomWDraft}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setRoomWDraft(e.target.value.replace(/[^0-9.]/g, ''))}
+              onBlur={() => applyRoomDimensions(roomWDraft, roomDDraft)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  applyRoomDimensions(roomWDraft, roomDDraft);
+                  e.currentTarget.blur();
+                }
+              }}
+              className="compact-input compact-input-sm"
+              aria-label="房間闊度（米）"
+            />
+            <span className="popover-label">× Y</span>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={roomDDraft}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setRoomDDraft(e.target.value.replace(/[^0-9.]/g, ''))}
+              onBlur={() => applyRoomDimensions(roomWDraft, roomDDraft)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  applyRoomDimensions(roomWDraft, roomDDraft);
+                  e.currentTarget.blur();
+                }
+              }}
+              className="compact-input compact-input-sm"
+              aria-label="房間深度（米）"
+            />
+            <span className="popover-label">m</span>
+            <span className="sep" />
+            <button type="button" className="icon-btn" onClick={startWalkScan} title="平面走動掃描">
+              <Footprints size={14} />
+            </button>
+            <button type="button" className="icon-btn primary" onClick={handleOpenCameraAR}>
+              <Camera size={14} />
+              <span>AR</span>
+            </button>
+          </div>
+        )}
+
         {/* PROFILE POPOVER (strictly single-line) */}
         {openPopover === 'profile' && (
           <div className="popover-row popover-right">
             <input
-              type="number"
-              min={1940}
-              max={2025}
-              value={profile.birthYear}
-              onChange={(e) =>
-                setProfile((p) => ({
-                  ...p,
-                  birthYear: Math.max(1940, Math.min(2025, Number(e.target.value) || 1994))
-                }))
-              }
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              maxLength={4}
+              value={birthYearDraft}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => handleBirthYearChange(e.target.value)}
+              onBlur={commitBirthYear}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  commitBirthYear();
+                  e.currentTarget.blur();
+                }
+              }}
               className="compact-input"
               aria-label="出生年份"
+              placeholder="YYYY"
             />
             <select
               value={profile.birthMonth}
@@ -533,6 +711,31 @@ export default function App() {
             <span className="chip">
               {analysis.fateTemp}·{analysis.luckyElements.map((e) => ELEMENT_LABEL[e]).join('')}
             </span>
+          </div>
+        )}
+
+        {/* WALK SCAN BANNER OR TRANSIENT HUD TOAST */}
+        {(hudToast || (isScanning && !cameraArOpen)) && (
+          <div className="hud-scan-banner">
+            {hudToast ? (
+              <span>{hudToast}</span>
+            ) : (
+              <>
+                <Footprints size={14} />
+                <span>掃描中：在平面拖曳或用方向鍵走動擴展範圍</span>
+                <button
+                  type="button"
+                  className="icon-btn primary"
+                  onClick={() => {
+                    setIsScanning(false);
+                    setActiveTool('select');
+                  }}
+                >
+                  <Check size={14} />
+                  <span>完成</span>
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -716,8 +919,16 @@ export default function App() {
           avatarPos={avatarPos}
           onHeadingChange={setCameraHeadingDeg}
           onDetectObject={handleDetectObject}
+          onScanCorner={handleScanCornerFromAR}
           onDropPinAtBearing={handleDropPinFromAR}
-          onClearDraft={() => setDraftObjects([])}
+          onClearDraft={() => {
+            setDraftObjects([]);
+            arCornerSeededRef.current = false;
+          }}
+          onFallbackWalkScan={() => {
+            setCameraArOpen(false);
+            startWalkScan();
+          }}
           onClose={() => setCameraArOpen(false)}
         />
       )}

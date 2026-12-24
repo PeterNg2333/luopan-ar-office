@@ -327,6 +327,54 @@ export function getZodiacDirections(birthYear: number): {
   };
 }
 
+export const BIRTH_YEAR_MIN = 1920;
+export const BIRTH_YEAR_MAX = 2030;
+export const ANALYSIS_YEAR_MIN = 2020;
+export const ANALYSIS_YEAR_MAX = 2035;
+
+export function sanitizeYearDraft(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 4);
+}
+
+export function parseCompleteBirthYear(draft: string): number | null {
+  if (!/^\d{4}$/.test(draft)) return null;
+  const num = Number(draft);
+  if (num < BIRTH_YEAR_MIN || num > BIRTH_YEAR_MAX) return null;
+  return num;
+}
+
+export function commitBirthYearDraft(draft: string, fallbackYear: number): number {
+  const digits = sanitizeYearDraft(draft);
+  if (!digits) return fallbackYear;
+  const num = Number(digits);
+  if (!Number.isFinite(num)) return fallbackYear;
+  return Math.max(BIRTH_YEAR_MIN, Math.min(BIRTH_YEAR_MAX, Math.round(num)));
+}
+
+export function projectBearingPoint(
+  origin: FloorPin,
+  bearingDeg: number,
+  distanceM: number
+): FloorPin {
+  const rad = (bearingDeg * Math.PI) / 180;
+  const x = Number((origin.x + Math.sin(rad) * distanceM).toFixed(2)) || 0;
+  const z = Number((origin.z - Math.cos(rad) * distanceM).toFixed(2)) || 0;
+  return { x, z };
+}
+
+export function expandBoundsForPoint(
+  prev: RoomBounds,
+  pt: FloorPin,
+  paddingM = 0.3
+): RoomBounds {
+  return {
+    minX: Math.min(prev.minX, pt.x - paddingM),
+    maxX: Math.max(prev.maxX, pt.x + paddingM),
+    minZ: Math.min(prev.minZ, pt.z - paddingM),
+    maxZ: Math.max(prev.maxZ, pt.z + paddingM)
+  };
+}
+
 export function headingToDirection(deg: number): Exclude<DirectionKey, 'C'> {
   const norm = ((deg % 360) + 360) % 360;
   const sectors: Array<Exclude<DirectionKey, 'C'>> = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];

@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppWindow,
   Armchair,
   CameraOff,
   Check,
+  Crosshair,
   DoorOpen,
+  Footprints,
   Loader2,
   Lock,
+  RefreshCw,
   ScanSearch,
   Trash2,
   Unlock
 } from 'lucide-react';
 import {
   headingToDirection,
+  projectBearingPoint,
   type DraftObject,
   type DraftObjectKind,
   type FloorPin,
@@ -36,8 +40,10 @@ interface CameraAROverlayProps {
   avatarPos: FloorPin;
   onHeadingChange: (deg: number) => void;
   onDetectObject: (obj: Omit<DraftObject, 'id'>) => void;
+  onScanCorner: (pos: FloorPin) => void;
   onDropPinAtBearing: (kind: 'door' | 'desk' | 'window', pos: FloorPin) => void;
   onClearDraft: () => void;
+  onFallbackWalkScan: () => void;
   onClose: () => void;
 }
 
@@ -66,12 +72,14 @@ const OFFICE_CLASS_MAP: Record<
   laptop: { kind: 'screen', label: '機', realH: 0.28 },
   tv: { kind: 'screen', label: '屏', realH: 0.45 },
   keyboard: { kind: 'desk', label: '枱', realH: 0.14 },
+  mouse: { kind: 'desk', label: '枱', realH: 0.12 },
   'potted plant': { kind: 'plant', label: '植', realH: 0.65 },
   vase: { kind: 'plant', label: '植', realH: 0.35 },
   refrigerator: { kind: 'storage', label: '櫃', realH: 1.65 },
   book: { kind: 'storage', label: '書', realH: 0.26 },
   backpack: { kind: 'storage', label: '物', realH: 0.45 },
-  suitcase: { kind: 'storage', label: '櫃', realH: 0.65 }
+  suitcase: { kind: 'storage', label: '櫃', realH: 0.65 },
+  clock: { kind: 'storage', label: '鐘', realH: 0.32 }
 };
 
 const DIR_LABELS: Array<{ deg: number; label: string }> = [
@@ -85,6 +93,63 @@ const DIR_LABELS: Array<{ deg: number; label: string }> = [
   { deg: 315, label: 'NW' }
 ];
 
+const SCAN_DIST_STEPS = [1.5, 2.5, 4.0, 6.0];
+
+function describeCameraError(err: unknown): string {
+  if (typeof window !== 'undefined' && !window.isSecureContext) {
+    return '瀏覽器要求 HTTPS 才能開啟相機';
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return '此瀏覽器不支援相機存取（請改用 Chrome / Safari）';
+  }
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return '相機權限被拒絕，請在瀏覽器設定允許相機存取後重試';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return '找不到可用的相機鏡頭';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return '相機正被其他應用程式佔用';
+  }
+  return '無法開啟相機，請檢查權限或改用平面手動掃描';
+}
+
+async function openCameraStream(): Promise<MediaStream> {
+  const attempts: MediaStreamConstraints[] = [
+    {
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
+      audio: false
+    },
+    {
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    },
+    {
+      video: true,
+      audio: false
+    }
+  ];
+
+  let lastErr: unknown = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error('Camera unavailable');
+}
+
 export function CameraAROverlay({
   analysis,
   bounds,
@@ -94,8 +159,10 @@ export function CameraAROverlay({
   avatarPos,
   onHeadingChange,
   onDetectObject,
+  onScanCorner,
   onDropPinAtBearing,
   onClearDraft,
+  onFallbackWalkScan,
   onClose
 }: CameraAROverlayProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -103,10 +170,27 @@ export function CameraAROverlay({
   const modelRef = useRef<CocoModel | null>(null);
 
   const [camState, setCamState] = useState<'loading' | 'live' | 'error'>('loading');
+  const [camError, setCamError] = useState<string>('');
+  const [camRetryKey, setCamRetryKey] = useState<number>(0);
   const [detectorState, setDetectorState] = useState<'loading' | 'ready' | 'off'>('loading');
   const [autoMap, setAutoMap] = useState<boolean>(true);
   const [compassLocked, setCompassLocked] = useState<boolean>(false);
+  const [hasLiveCompass, setHasLiveCompass] = useState<boolean>(false);
   const [liveCount, setLiveCount] = useState<number>(0);
+  const [scanDistIdx, setScanDistIdx] = useState<number>(1); // 2.5m default
+  const [scannedCorners, setScannedCorners] = useState<FloorPin[]>([]);
+  const [toast, setToast] = useState<string>('');
+
+  const toastTimerRef = useRef<number>(0);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => window.clearTimeout(toastTimerRef.current);
+  }, []);
 
   const headingRef = useRef<number>(headingDeg);
   headingRef.current = headingDeg;
@@ -118,40 +202,56 @@ export function CameraAROverlay({
   const detectCbRef = useRef(onDetectObject);
   detectCbRef.current = onDetectObject;
 
+  const dragStartRef = useRef<{ x: number; startHeading: number; moved: boolean } | null>(null);
+
   const lastPredictionsRef = useRef<
     Array<{ bbox: [number, number, number, number]; label: string; dist: number; score: number }>
   >([]);
 
-  // Start rear camera
+  // Start rear camera with graceful constraint fallbacks
   useEffect(() => {
     let stream: MediaStream | null = null;
     let active = true;
 
     async function startCamera() {
+      setCamState('loading');
+      setCamError('');
       try {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          if (active) setCamState('error');
-          return;
+          throw new Error('MediaDevices unavailable');
         }
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          },
-          audio: false
-        });
+        stream = await openCameraStream();
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-          setCamState('live');
+        const video = videoRef.current;
+        if (video) {
+          video.muted = true;
+          video.playsInline = true;
+          video.srcObject = stream;
+          if (video.readyState < 1) {
+            await new Promise<void>((resolve) => {
+              const onLoaded = () => {
+                video.removeEventListener('loadedmetadata', onLoaded);
+                resolve();
+              };
+              video.addEventListener('loadedmetadata', onLoaded, { once: true });
+              window.setTimeout(resolve, 1200);
+            });
+          }
+          try {
+            await video.play();
+          } catch {
+            // Some mobile WebViews defer play until user tap; keep stream attached
+          }
+          if (active) setCamState('live');
         }
-      } catch {
-        if (active) setCamState('error');
+      } catch (err) {
+        if (active) {
+          setCamState('error');
+          setCamError(describeCameraError(err));
+        }
       }
     }
 
@@ -162,7 +262,7 @@ export function CameraAROverlay({
         stream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, []);
+  }, [camRetryKey]);
 
   // Stabilized, tilt-compensated compass subscription (no dual-source jumping or 90-deg flip)
   useEffect(() => {
@@ -170,21 +270,40 @@ export function CameraAROverlay({
     return subscribeStableCompass({
       smoothing: 0.12,
       deadbandDeg: 0.5,
-      onHeading: onHeadingChange
+      onHeading: (deg) => {
+        setHasLiveCompass(true);
+        onHeadingChange(deg);
+      }
     });
   }, [compassLocked, onHeadingChange]);
 
-  // Lazy-load pure-frontend TensorFlow.js COCO-SSD model
+  // Lazy-load pure-frontend TensorFlow.js COCO-SSD model with WebGL -> CPU fallback
   useEffect(() => {
     let cancelled = false;
     async function loadDetector() {
       try {
         const tf = await import('@tensorflow/tfjs');
-        await tf.ready();
+        try {
+          await tf.ready();
+        } catch {
+          await tf.setBackend('cpu');
+          await tf.ready();
+        }
         const cocoSsd = await import('@tensorflow-models/coco-ssd');
-        const loaded = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+        let loaded: unknown;
+        try {
+          loaded = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+        } catch {
+          if (tf.getBackend() !== 'cpu') {
+            await tf.setBackend('cpu');
+            await tf.ready();
+            loaded = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+          } else {
+            throw new Error('Model load failed');
+          }
+        }
         if (!cancelled) {
-          modelRef.current = loaded as unknown as CocoModel;
+          modelRef.current = loaded as CocoModel;
           setDetectorState('ready');
         }
       } catch {
@@ -210,7 +329,7 @@ export function CameraAROverlay({
 
       if (video && model && video.readyState >= 2 && video.videoWidth > 0) {
         try {
-          const preds = await model.detect(video, 10, 0.38);
+          const preds = await model.detect(video, 10, 0.32);
           const vw = video.videoWidth;
           const vh = video.videoHeight;
           const focalPx = vh * 1.15;
@@ -226,7 +345,7 @@ export function CameraAROverlay({
             if (!info) continue;
             const [bx, , bw, bh] = p.bbox;
             const rawDist = (info.realH * focalPx) / Math.max(24, bh);
-            const dist = Math.max(0.9, Math.min(4.6, Number(rawDist.toFixed(2))));
+            const dist = Math.max(0.9, Math.min(5.0, Number(rawDist.toFixed(2))));
 
             mapped.push({
               bbox: p.bbox,
@@ -235,19 +354,17 @@ export function CameraAROverlay({
               score: p.score
             });
 
-            if (autoMapRef.current && p.score >= 0.44) {
+            if (autoMapRef.current && p.score >= 0.36) {
               const cxRatio = (bx + bw / 2) / vw - 0.5;
               const bearingDeg = headingRef.current + cxRatio * 60;
-              const rad = (bearingDeg * Math.PI) / 180;
-              const worldX = Number((avatarRef.current.x + Math.sin(rad) * dist).toFixed(2));
-              const worldZ = Number((avatarRef.current.z - Math.cos(rad) * dist).toFixed(2));
+              const projected = projectBearingPoint(avatarRef.current, bearingDeg, dist);
 
               detectCbRef.current({
                 kind: info.kind,
                 label: info.label,
                 rawClass: p.class,
-                x: worldX,
-                z: worldZ,
+                x: projected.x,
+                z: projected.z,
                 score: p.score
               });
             }
@@ -261,7 +378,7 @@ export function CameraAROverlay({
       }
 
       if (!stopped) {
-        timer = window.setTimeout(runStep, 260);
+        timer = window.setTimeout(runStep, 280);
       }
     };
 
@@ -337,14 +454,14 @@ export function CameraAROverlay({
           // 2. Center Luo Pan Optical Reticle
           const cx = w / 2;
           const cy = h / 2;
-          ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
-          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.arc(cx, cy, 34, 0, Math.PI * 2);
           ctx.stroke();
 
-          ctx.strokeStyle = 'rgba(234, 88, 12, 0.85)';
-          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = 'rgba(234, 88, 12, 0.9)';
+          ctx.lineWidth = 1.6;
           ctx.beginPath();
           ctx.moveTo(cx - 12, cy);
           ctx.lineTo(cx - 4, cy);
@@ -371,11 +488,9 @@ export function CameraAROverlay({
               const bh = pred.bbox[3] * scale;
               const corner = Math.min(18, bw * 0.25, bh * 0.25);
 
-              // Subtle warm tint fill
               ctx.fillStyle = 'rgba(245, 158, 11, 0.10)';
               ctx.fillRect(x, y, bw, bh);
 
-              // Crisp orange-gold corner brackets
               ctx.strokeStyle = '#F59E0B';
               ctx.lineWidth = 2.4;
               ctx.beginPath();
@@ -393,14 +508,17 @@ export function CameraAROverlay({
               ctx.lineTo(x + bw, y + bh - corner);
               ctx.stroke();
 
-              // Single-line pill tag
               const tag = `${pred.label} ${pred.dist.toFixed(1)}m`;
               ctx.font = '700 11px -apple-system, sans-serif';
               const tw = ctx.measureText(tag).width + 14;
               const ty = Math.max(24, y - 24);
               ctx.fillStyle = '#EA580C';
               ctx.beginPath();
-              ctx.roundRect(x, ty, tw, 20, 6);
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(x, ty, tw, 20, 6);
+              } else {
+                ctx.rect(x, ty, tw, 20);
+              }
               ctx.fill();
               ctx.fillStyle = '#FFFDF8';
               ctx.textAlign = 'left';
@@ -421,13 +539,60 @@ export function CameraAROverlay({
   const aimedPalace =
     analysis.palaces.find((p) => p.dir === aimedDir) ?? analysis.palaces[4];
 
+  const scanDistM = SCAN_DIST_STEPS[scanDistIdx];
+
+  const handleScanCornerHere = () => {
+    const pt = projectBearingPoint(avatarPos, headingDeg, scanDistM);
+    setScannedCorners((prev) => [...prev.slice(-23), pt]);
+    onScanCorner(pt);
+    showToast(`已掃描牆角 · ${aimedPalace.dirLabel} ${scanDistM.toFixed(1)}m`);
+  };
+
   const dropAhead = (kind: 'door' | 'desk' | 'window') => {
-    const dist = kind === 'desk' ? 1.8 : 2.6;
-    const rad = (headingDeg * Math.PI) / 180;
-    onDropPinAtBearing(kind, {
-      x: Number((avatarPos.x + Math.sin(rad) * dist).toFixed(2)),
-      z: Number((avatarPos.z - Math.cos(rad) * dist).toFixed(2))
-    });
+    const dist = kind === 'desk' ? Math.min(scanDistM, 2.0) : scanDistM;
+    const pt = projectBearingPoint(avatarPos, headingDeg, dist);
+    onDropPinAtBearing(kind, pt);
+    const label = kind === 'door' ? '大門' : kind === 'desk' ? '座位' : '窗戶';
+    showToast(`已標記${label} · ${aimedPalace.dirLabel} ${dist.toFixed(1)}m`);
+  };
+
+  const handleClear = () => {
+    setScannedCorners([]);
+    onClearDraft();
+    showToast('已清除掃描草圖');
+  };
+
+  // Allow horizontal swipe on AR viewport to steer compass manually when needed (desktop or locked compass)
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragStartRef.current = {
+      x: e.clientX,
+      startHeading: headingRef.current,
+      moved: false
+    };
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragStartRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.x;
+    if (Math.abs(dx) > 6) {
+      d.moved = true;
+      if (!hasLiveCompass || compassLocked) {
+        onHeadingChange(Math.round(normalizeDeg(d.startHeading - dx * 0.45)));
+      }
+    }
+  };
+
+  const handleStagePointerUp = () => {
+    const d = dragStartRef.current;
+    dragStartRef.current = null;
+    if (d && !d.moved && camState === 'live') {
+      const video = videoRef.current;
+      if (video && video.paused) {
+        video.play().catch(() => {});
+      }
+      handleScanCornerHere();
+    }
   };
 
   // Mini radar projection helper
@@ -443,12 +608,49 @@ export function CameraAROverlay({
 
   return (
     <div className="ar-cam-root">
-      <video ref={videoRef} className="ar-cam-video" playsInline muted autoPlay />
-      <canvas ref={canvasRef} className="ar-cam-canvas" />
+      <div
+        className="ar-stage-touch"
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerUp}
+      >
+        <video ref={videoRef} className="ar-cam-video" playsInline muted autoPlay />
+        <canvas ref={canvasRef} className="ar-cam-canvas" />
+      </div>
+
+      {camState === 'loading' && (
+        <div className="ar-cam-fallback">
+          <div className="ar-error-card">
+            <Loader2 size={24} className="spin" />
+            <span>正在開啟相機…</span>
+          </div>
+        </div>
+      )}
 
       {camState === 'error' && (
         <div className="ar-cam-fallback">
-          <CameraOff size={28} />
+          <div className="ar-error-card">
+            <CameraOff size={26} />
+            <div className="ar-error-text">{camError || '無法開啟相機'}</div>
+            <div className="ar-error-actions">
+              <button
+                type="button"
+                className="icon-btn primary"
+                onClick={() => setCamRetryKey((k) => k + 1)}
+              >
+                <RefreshCw size={14} />
+                <span>重試相機</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onFallbackWalkScan}
+              >
+                <Footprints size={14} />
+                <span>改用平面手動掃描</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -481,16 +683,24 @@ export function CameraAROverlay({
           </button>
           <button
             type="button"
-            className={`icon-btn ${autoMap ? 'active' : ''}`}
+            className={`icon-btn ${autoMap && detectorState !== 'off' ? 'active' : ''}`}
             onClick={() => setAutoMap((v) => !v)}
-            title="AI 物件掃描"
+            title={
+              detectorState === 'loading'
+                ? 'AI 物件模型載入中'
+                : detectorState === 'off'
+                  ? 'AI 模型離線，請點按「掃牆角」手動掃描'
+                  : '切換 AI 自動物件掃描'
+            }
           >
             {detectorState === 'loading' ? (
               <Loader2 size={15} className="spin" />
             ) : (
               <ScanSearch size={15} />
             )}
-            <span className="mono">{draftObjects.length || liveCount}</span>
+            <span className="mono">
+              {detectorState === 'off' ? '手動' : draftObjects.length || liveCount}
+            </span>
           </button>
           <button
             type="button"
@@ -503,7 +713,19 @@ export function CameraAROverlay({
         </div>
       </div>
 
-      {/* Live Mini Office Draft Radar (pure geometry, zero text) */}
+      {/* Live Hint / Action Toast */}
+      {(toast || (camState === 'live' && scannedCorners.length === 0 && draftObjects.length === 0)) && (
+        <div className="ar-status-toast">
+          {toast ||
+            (detectorState === 'loading'
+              ? '對準牆角點畫面或按「掃牆角」描繪房間（AI 載入中…）'
+              : detectorState === 'off'
+                ? 'AI 離線：對準牆角點畫面或按「掃牆角」描繪辦公室'
+                : '轉動相機自動掃描傢俱，或點畫面／「掃牆角」標記牆邊')}
+        </div>
+      )}
+
+      {/* Live Mini Office Draft Radar */}
       <div className="ar-radar">
         <svg viewBox="0 0 96 96" width="96" height="96">
           <rect
@@ -516,11 +738,16 @@ export function CameraAROverlay({
             stroke="#DFC8A2"
             strokeWidth="1.2"
           />
-          {/* 3x3 Luo Shu Grid */}
           <line x1="35.3" y1="10" x2="35.3" y2="86" stroke="#E9D8B8" strokeWidth="0.9" />
           <line x1="60.6" y1="10" x2="60.6" y2="86" stroke="#E9D8B8" strokeWidth="0.9" />
           <line x1="10" y1="35.3" x2="86" y2="35.3" stroke="#E9D8B8" strokeWidth="0.9" />
           <line x1="10" y1="60.6" x2="86" y2="60.6" stroke="#E9D8B8" strokeWidth="0.9" />
+
+          {/* Scanned wall/corner points */}
+          {scannedCorners.map((pt, idx) => {
+            const p = toRadar(pt);
+            return <circle key={`${pt.x}-${pt.z}-${idx}`} cx={p.x} cy={p.y} r="2.6" fill="#9A5B13" />;
+          })}
 
           {/* Detected Draft Objects */}
           {draftObjects.map((o) => {
@@ -565,11 +792,32 @@ export function CameraAROverlay({
           />
           <circle cx={userRadar.x} cy={userRadar.y} r="3.8" fill="#1F1710" stroke="#F59E0B" strokeWidth="1.5" />
         </svg>
+        <div className="ar-radar-dim mono">
+          {roomW.toFixed(1)}×{roomD.toFixed(1)}m
+        </div>
       </div>
 
-      {/* Bottom AR Quick Pin Bar (pure icons) */}
+      {/* Bottom AR Scan & Quick Pin Bar */}
       <div className="ar-bottom-bar">
         <div className="hud-bar">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setScanDistIdx((i) => (i + 1) % SCAN_DIST_STEPS.length)}
+            title="切換掃描距離"
+          >
+            <span className="mono">{scanDistM.toFixed(1)}m</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn primary"
+            onClick={handleScanCornerHere}
+            title="掃描此方向牆角並擴展房間尺寸"
+          >
+            <Crosshair size={15} />
+            <span>掃牆角</span>
+          </button>
+          <span className="sep" />
           <button
             type="button"
             className="icon-btn"
@@ -598,7 +846,7 @@ export function CameraAROverlay({
           <button
             type="button"
             className="icon-btn"
-            onClick={onClearDraft}
+            onClick={handleClear}
             title="清除草圖"
           >
             <Trash2 size={15} />
